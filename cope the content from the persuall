@@ -1,0 +1,134 @@
+(function () {
+  // ===== Adjustable thresholds =====
+  var FOOTNOTE_BOTTOM_RATIO = 0.84; // spans whose top is lower than 84% of page height are "bottom area"
+  var MIN_BODY_FONT_PX = 12;        // small text (likely footnotes) will be filtered out
+  var LINE_MERGE_THRESHOLD = 3;     // px tolerance to consider same line
+  var PARA_GAP_FACTOR = 0.6;        // gap > prevLineHeight * factor => new paragraph
+  var DROP_SUPERSCRIPT_NUM = true;  // drop tiny standalone numbers (footnote markers)
+
+  // ===== Helpers =====
+  function rect(el){ return el.getBoundingClientRect(); }
+  function pageOf(el){ return el.closest(".page"); }
+  function toNum(v){ var n=parseInt(v,10); return isNaN(n)?0:n; }
+  function intersects(a,b){
+    return !(a.right < b.left || a.left > b.right || a.bottom < b.top || a.top > b.bottom);
+  }
+
+  // 1) Collect spans from textLayer
+  var spans = Array.prototype.slice.call(document.querySelectorAll("#pages-container .textLayer span"));
+  if (!spans.length){ console.log("[Info] No spans found. Scroll to load all pages, then run again."); return; }
+
+  // 2) Collect canvas regions (figures/images) to exclude text overlapping them
+  var canvases = Array.prototype.slice.call(document.querySelectorAll("#pages-container .canvasWrapper canvas"));
+  var canvasRects = canvases.map(rect);
+
+  // 3) Map spans to sortable items and filter noise (footnotes, figure captions, superscripts)
+  var items = [];
+  spans.forEach(function(s){
+    var pg = pageOf(s); if (!pg) return;
+    var pgRect = rect(pg);
+    var r = rect(s);
+    var relTop = (r.top - pgRect.top) / Math.max(1, pgRect.height); // 0~1
+    var fontSize = parseFloat(window.getComputedStyle(s).fontSize) || r.height;
+
+    var t = (s.innerText || "").replace(/\s+/g," ").trim();
+    if (!t) return;
+
+    // drop if overlaps an image/canvas area (likely diagram text)
+    for (var i=0;i<canvasRects.length;i++){
+      if (intersects(r, canvasRects[i])) return;
+    }
+
+    // drop bottom small-text (footnotes area)
+    if (relTop > FOOTNOTE_BOTTOM_RATIO && fontSize < MIN_BODY_FONT_PX) return;
+
+    // drop tiny numeric superscripts like "123" or "1" near top of line
+    if (DROP_SUPERSCRIPT_NUM && /^[0-9]{1,3}$/.test(t) && fontSize < MIN_BODY_FONT_PX) return;
+
+    items.push({
+      page: toNum(pg.getAttribute("data-page") || pg.getAttribute("data-page-number")),
+      top: Math.round(r.top*10)/10,
+      left: Math.round(r.left*10)/10,
+      height: r.height,
+      font: fontSize,
+      text: t
+    });
+  });
+
+  if (!items.length){ console.log("[Info] Nothing after filtering. Try lowering thresholds."); return; }
+
+  // 4) Sort: page -> row -> col
+  items.sort(function(a,b){
+    if (a.page !== b.page) return a.page - b.page;
+    if (a.top !== b.top) return a.top - b.top;
+    return a.left - b.left;
+  });
+
+  // 5) Merge spans into lines
+  var lines = [], cur=[];
+  function flushLine(){
+    if (!cur.length) return;
+    cur.sort(function(a,b){ return a.left - b.left; });
+    var lineText = "";
+    cur.forEach(function(it){
+      if (lineText && /-$/.test(lineText)) {
+        lineText = lineText.replace(/-$/,"") + it.text; // join hyphenation
+      } else {
+        lineText += (lineText ? " " : "") + it.text;
+      }
+    });
+    var avgTop = cur.reduce(function(s,x){return s+x.top;},0)/cur.length;
+    var avgH   = cur.reduce(function(s,x){return s+x.height;},0)/cur.length;
+    lines.push({page:cur[0].page, top:avgTop, height:avgH, text:lineText.trim()});
+    cur=[];
+  }
+
+  items.forEach(function(it){
+    if (!cur.length){ cur.push(it); return; }
+    var first = cur[0];
+    if (it.page===first.page && Math.abs(it.top-first.top)<=LINE_MERGE_THRESHOLD){
+      cur.push(it);
+    } else {
+      flushLine();
+      cur.push(it);
+    }
+  });
+  flushLine();
+
+  // 6) Merge lines into paragraphs (by vertical gap)
+  lines.sort(function(a,b){ if (a.page!==b.page) return a.page-b.page; return a.top-b.top; });
+  var paras=[], pbuf=[];
+  function flushPara(){ if (!pbuf.length) return; paras.push(pbuf.map(function(l){return l.text;}).join(" ")); pbuf=[]; }
+
+  for (var i=0;i<lines.length;i++){
+    var curL = lines[i], prevL = lines[i-1];
+    if (!prevL || curL.page!==prevL.page){
+      flushPara(); pbuf.push(curL); continue;
+    }
+    var gap = curL.top - (prevL.top + prevL.height);
+    var bigGap = gap > prevL.height * PARA_GAP_FACTOR;
+    if (bigGap){ flushPara(); pbuf.push(curL); }
+    else { pbuf.push(curL); }
+  }
+  flushPara();
+
+  var text = paras.join("\n\n")
+    .replace(/[ \t]+\n/g,"\n")
+    .replace(/\n{3,}/g,"\n\n")
+    .trim();
+
+  // 7) Output + copy + download
+  console.clear();
+  console.log(text || "[No text captured]");
+  try { if (typeof copy==="function"){ copy(text); console.log("[Info] Copied to clipboard."); } } catch(e){}
+  try {
+    var blob = new Blob([text], {type:"text/plain;charset=utf-8"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (document.title || "extracted") + ".txt";
+    document.body.appendChild(a);
+    a.click(); a.remove();
+    URL.revokeObjectURL(a.href);
+    console.log("[Info] Downloaded .txt");
+  } catch(e){ console.warn("[Warn] Download failed:", e); }
+})();
